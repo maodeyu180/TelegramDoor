@@ -31,7 +31,12 @@ import {
 } from './store';
 import { handleUpdate, sendAdminReply } from './bot';
 import { ownerCommands, telegram, TelegramError } from './telegram';
-import { completeChallenge, failChallenge } from './verification';
+import {
+  completeChallenge,
+  failChallenge,
+  updateChallengeMessage,
+  verificationSuccessText,
+} from './verification';
 import { DatabaseSetupError, ensureDatabase } from './database';
 
 type Context = { Bindings: Env; Variables: { sessionId: string } };
@@ -470,8 +475,15 @@ app.post('/api/challenge/verify', async (c) => {
     await failChallenge(ctx, id, user.id);
     return c.json({ error: '验证未通过，请回到 Telegram 重新获取链接' }, 400);
   }
+  // Read before consumption cascades to the stored prompt; old links may have none.
+  const prompt = await c.env.DB.prepare(
+    'SELECT message_id FROM challenge_messages WHERE challenge_id=?',
+  )
+    .bind(id)
+    .first<{ message_id: number }>();
   if (!(await completeChallenge(ctx, id, user.id, 'turnstile', '')))
     return c.json({ error: '验证链接已被使用或已失效' }, 409);
+  await updateChallengeMessage(ctx, user.id, prompt?.message_id ?? null, verificationSuccessText);
   return c.json({ ok: true });
 });
 

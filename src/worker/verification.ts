@@ -4,6 +4,9 @@ import { isBanned, now, randomToken } from './security';
 import { getUser, getValue, logEvent, takeRate } from './store';
 import { sendText, telegram, TelegramError } from './telegram';
 
+export const verificationSuccessText =
+  '✅ 验证通过\n\n现在可以发送留言了。验证前的消息未转发，请重新发送。';
+
 export async function issueChallenge(ctx: BotContext, user: Person): Promise<void> {
   const { env, settings } = ctx,
     at = now();
@@ -60,17 +63,28 @@ export async function issueChallenge(ctx: BotContext, user: Person): Promise<voi
     };
     prompt = `${settings.welcome}\n\n请选择 ${a} + ${b} 的结果。\n5 分钟内有效，验证后请重新发送留言。`;
   }
-  await env.DB.prepare(
-    `INSERT INTO challenges(id,user_id,kind,answer,expires_at,created_at) VALUES(?,?,?,?,?,?)
-    ON CONFLICT(user_id) DO UPDATE SET id=excluded.id,kind=excluded.kind,answer=excluded.answer,expires_at=excluded.expires_at,created_at=excluded.created_at`,
-  )
-    .bind(id, user.id, settings.verification, answer, at + 300, at)
-    .run();
+  await env.DB.batch([
+    // Replacing a challenge also removes its old Telegram prompt association.
+    env.DB.prepare('DELETE FROM challenges WHERE user_id=?').bind(user.id),
+    env.DB.prepare(
+      'INSERT INTO challenges(id,user_id,kind,answer,expires_at,created_at) VALUES(?,?,?,?,?,?)',
+    ).bind(id, user.id, settings.verification, answer, at + 300, at),
+  ]);
+  let sent: { message_id: number };
   try {
-    await sendText(env, user.id, prompt, { reply_markup });
+    sent = await sendText(env, user.id, prompt, { reply_markup });
   } catch (error) {
     await env.DB.prepare('DELETE FROM challenges WHERE id=?').bind(id).run();
     throw error;
+  }
+  if (settings.verification === 'turnstile') {
+    // The browser never supplies Telegram IDs. Persist the bot's own response,
+    // but don't recreate a challenge that was consumed/reset while sending.
+    await env.DB.prepare(
+      'INSERT INTO challenge_messages(challenge_id,message_id) SELECT id,? FROM challenges WHERE id=? AND user_id=?',
+    )
+      .bind(sent.message_id, id, user.id)
+      .run();
   }
 }
 
@@ -153,7 +167,7 @@ export async function nativeVerify(
   }
   return (await completeChallenge(ctx, id, userId, 'native', answer))
     ? {
-        text: '✅ 验证通过\n\n现在可以发送留言了。验证前的消息未转发，请重新发送。',
+        text: verificationSuccessText,
         updateMessage: true,
       }
     : { text: '验证已失效，请重试。' };
@@ -162,27 +176,29 @@ export async function nativeVerify(
 export async function updateChallengeMessage(
   ctx: BotContext,
   userId: string,
-  messageId: number,
+  messageId: number | null,
   text: string,
 ): Promise<void> {
-  try {
-    await telegram(ctx.env, 'editMessageText', {
-      chat_id: userId,
-      message_id: messageId,
-      text,
-      reply_markup: { inline_keyboard: [] },
-    });
-    return;
-  } catch (error) {
-    if (error instanceof TelegramError && error.description.includes('message is not modified'))
+  if (messageId !== null) {
+    try {
+      await telegram(ctx.env, 'editMessageText', {
+        chat_id: userId,
+        message_id: messageId,
+        text,
+        reply_markup: { inline_keyboard: [] },
+      });
       return;
+    } catch (error) {
+      if (error instanceof TelegramError && error.description.includes('message is not modified'))
+        return;
+    }
   }
   // Verification is already stored. A missing/uneditable prompt must not undo it
   // or replay a consumed challenge; send a persistent result as a best-effort fallback.
   try {
-    if (await takeRate(ctx.env, `verify-result:${userId}:${messageId}`, 1, 60))
+    if (await takeRate(ctx.env, `verify-result:${userId}:${messageId ?? 'untracked'}`, 1, 60))
       await sendText(ctx.env, userId, text);
   } catch {
-    // The callback acknowledgement still carries the result if both message APIs fail.
+    // The callback acknowledgement or verification web page still shows the result.
   }
 }

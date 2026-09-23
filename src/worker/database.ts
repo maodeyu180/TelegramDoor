@@ -1,6 +1,8 @@
 import initialSchema from '../../migrations/0001_initial.sql';
+import challengeMessagesSchema from '../../migrations/0002_challenge_messages.sql';
 
 const initialMigration = '0001_initial.sql';
+const challengeMessagesMigration = '0002_challenge_messages.sql';
 // Cache completed work only. Sharing in-flight D1 promises across requests can
 // cause Workers cross-request I/O errors, and a failure must remain retryable.
 const ready = new WeakSet<D1Database>();
@@ -47,6 +49,20 @@ export async function ensureDatabase(db: D1Database | undefined): Promise<void> 
         )`),
         ...statements.map((sql) => db.prepare(sql)),
         db.prepare('INSERT OR IGNORE INTO d1_migrations(name) VALUES(?)').bind(initialMigration),
+      ]);
+    }
+    const hasChallengeMessages = await db
+      .prepare('SELECT name FROM d1_migrations WHERE name=?')
+      .bind(challengeMessagesMigration)
+      .first();
+    if (!hasChallengeMessages) {
+      // Explicitly allow this additive, idempotent migration for existing installs.
+      // Keep arbitrary future SQL out of the request-time bootstrap.
+      await db.batch([
+        db.prepare(challengeMessagesSchema),
+        db
+          .prepare('INSERT OR IGNORE INTO d1_migrations(name) VALUES(?)')
+          .bind(challengeMessagesMigration),
       ]);
     }
     ready.add(db);

@@ -1,0 +1,4 @@
+CREATE TABLE IF NOT EXISTS challenge_messages (
+  challenge_id TEXT PRIMARY KEY REFERENCES challenges(id) ON DELETE CASCADE ON UPDATE CASCADE,
+  message_id INTEGER NOT NULL
+);

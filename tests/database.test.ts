@@ -94,16 +94,65 @@ describe('deployment database bootstrap', () => {
     expect(after.map((r) => r.results)).toEqual(before.map((r) => r.results));
   });
 
-  it('records the initial migration in the format understood by Wrangler migrations', async () => {
+  it('records automatic migrations in the format understood by Wrangler migrations', async () => {
     await ensureDatabase(env.DB);
     await env.DB.prepare("INSERT INTO settings(key,value) VALUES('sentinel','keep')").run();
     await applyD1Migrations(bindingsEnv.DB, bindingsEnv.TEST_MIGRATIONS);
     expect((await env.DB.prepare('SELECT name FROM d1_migrations').all()).results).toEqual([
       { name: '0001_initial.sql' },
+      { name: '0002_challenge_messages.sql' },
     ]);
     expect(
       await env.DB.prepare("SELECT value FROM settings WHERE key='sentinel'").first('value'),
     ).toBe('keep');
+  });
+
+  it('upgrades an existing database without losing active challenges or verification', async () => {
+    await applyD1Migrations(bindingsEnv.DB, bindingsEnv.TEST_MIGRATIONS.slice(0, 1));
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO users(id,name,first_seen,last_seen,verified_until,banned_until) VALUES('100001','访客',1,2,123456,-1)",
+      ),
+      env.DB.prepare(
+        "INSERT INTO challenges(id,user_id,kind,expires_at,created_at) VALUES('old-link','100001','turnstile',9999999999,1)",
+      ),
+    ]);
+    const before = await env.DB.batch([
+      env.DB.prepare('SELECT * FROM users'),
+      env.DB.prepare('SELECT * FROM challenges'),
+    ]);
+    await Promise.all([ensureDatabase(freshBinding()), ensureDatabase(freshBinding())]);
+    const after = await env.DB.batch([
+      env.DB.prepare('SELECT * FROM users'),
+      env.DB.prepare('SELECT * FROM challenges'),
+    ]);
+    expect(after.map((r) => r.results)).toEqual(before.map((r) => r.results));
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM challenge_messages').first('n')).toBe(0);
+    await applyD1Migrations(bindingsEnv.DB, bindingsEnv.TEST_MIGRATIONS);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM d1_migrations').first('n')).toBe(2);
+  });
+
+  it('retries a failed additive migration without marking it applied or losing old data', async () => {
+    await applyD1Migrations(bindingsEnv.DB, bindingsEnv.TEST_MIGRATIONS.slice(0, 1));
+    await env.DB.prepare("INSERT INTO settings(key,value) VALUES('sentinel','keep')").run();
+    const realBatch = bindingsEnv.DB.batch.bind(bindingsEnv.DB);
+    vi.spyOn(env.DB, 'batch').mockImplementationOnce((statements) =>
+      realBatch([...statements, env.DB.prepare('INSERT INTO missing_table VALUES(1)')]),
+    );
+    await expect(ensureDatabase(env.DB)).rejects.toThrow('数据库初始化');
+    expect(await env.DB.prepare('SELECT name FROM d1_migrations').all()).toMatchObject({
+      results: [{ name: '0001_initial.sql' }],
+    });
+    expect(
+      await env.DB.prepare(
+        "SELECT name FROM sqlite_master WHERE name='challenge_messages'",
+      ).first(),
+    ).toBeNull();
+    await ensureDatabase(env.DB);
+    expect(
+      await env.DB.prepare("SELECT value FROM settings WHERE key='sentinel'").first('value'),
+    ).toBe('keep');
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM d1_migrations').first('n')).toBe(2);
   });
 
   it('keeps visitor verification after a cold start against the same database', async () => {
@@ -150,14 +199,14 @@ describe('deployment database bootstrap', () => {
     expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM challenges').first('n')).toBe(0);
   });
 
-  it('tolerates concurrent cold starts and keeps a single migration record', async () => {
+  it('tolerates concurrent cold starts and records each migration once', async () => {
     await Promise.all([
       ensureDatabase(freshBinding()),
       ensureDatabase(freshBinding()),
       ensureDatabase(freshBinding()),
     ]);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM d1_migrations').first('count')).toBe(
-      1,
+      2,
     );
     const batch = vi.spyOn(env.DB, 'batch');
     await ensureDatabase(env.DB);
@@ -216,7 +265,7 @@ describe('deployment database bootstrap', () => {
     await waitOnExecutionContext(ctx);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM events').first('count')).toBe(0);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM d1_migrations').first('count')).toBe(
-      1,
+      2,
     );
   });
 });

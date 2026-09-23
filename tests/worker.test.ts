@@ -1070,25 +1070,141 @@ describe('Turnstile server validation', () => {
     await webhook({ message: msg(userId, '/verify') });
     return (await env.DB.prepare('SELECT * FROM challenges').first<Challenge>())!;
   }
-  it('requires hostname, action and challenge binding, consumes token exactly once', async () => {
-    const challenge = await prepare();
+  function accept(challenge: Challenge) {
     turnstileResult = {
       success: true,
       hostname: 'door.example.com',
       action: 'telegramdoor',
       cdata: challenge.id,
     };
+  }
+  function submit(challenge: Challenge, extra: Record<string, unknown> = {}) {
+    return request('/api/challenge/verify', 'POST', {
+      id: challenge.id,
+      token: 'test-token',
+      ...extra,
+    });
+  }
+  it('updates the original Telegram prompt once, using only server-bound IDs', async () => {
+    const challenge = await prepare();
+    const promptId = nextId;
+    expect(await (await request(`/api/challenge/${challenge.id}`)).json()).toEqual({
+      siteKey: 'test-site',
+      expiresAt: challenge.expires_at,
+    });
+    accept(challenge);
     expect(
-      (await request('/api/challenge/verify', 'POST', { id: challenge.id, token: 'test-token' }))
-        .status,
+      (await submit(challenge, { user_id: '200002', chat_id: '200002', message_id: 999 })).status,
     ).toBe(200);
-    expect((await getUser(env, userId))!.verified_until).toBeGreaterThan(now());
-    expect(
-      (await request('/api/challenge/verify', 'POST', { id: challenge.id, token: 'test-token' }))
-        .status,
-    ).toBe(410);
+    const expires = (await getUser(env, userId))!.verified_until;
+    expect(expires).toBeGreaterThan(now());
+    expect(calls.filter((c) => c.method === 'editMessageText')).toEqual([
+      {
+        method: 'editMessageText',
+        body: {
+          chat_id: userId,
+          message_id: promptId,
+          text: '✅ 验证通过\n\n现在可以发送留言了。验证前的消息未转发，请重新发送。',
+          reply_markup: { inline_keyboard: [] },
+        },
+      },
+    ]);
+    expect(calls.filter((c) => c.method === 'sendMessage')).toHaveLength(1);
+    expect(await env.DB.prepare('SELECT * FROM challenge_messages').first()).toBeNull();
+    const count = calls.length;
+    expect((await submit(challenge)).status).toBe(410);
+    expect(calls).toHaveLength(count);
+    expect((await getUser(env, userId))!.verified_until).toBe(expires);
     expect(calls.filter((c) => c.method === 'siteverify')).toHaveLength(1);
   });
+  it('sends a separate success notice if the original prompt can no longer be edited', async () => {
+    const challenge = await prepare();
+    accept(challenge);
+    telegramFailure = {
+      method: 'editMessageText',
+      code: 400,
+      description: 'message to edit not found',
+    };
+    const response = await submit(challenge);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    expect(calls.at(-1)).toMatchObject({
+      method: 'sendMessage',
+      body: { chat_id: userId, text: expect.stringContaining('✅ 验证通过') },
+    });
+    expect((await getUser(env, userId))!.verified_until).toBeGreaterThan(now());
+    const count = calls.length;
+    expect((await submit(challenge)).status).toBe(410);
+    expect(calls).toHaveLength(count);
+  });
+  it('keeps web verification successful even if both Telegram feedback APIs fail', async () => {
+    const challenge = await prepare();
+    accept(challenge);
+    const original = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      if (String(input).startsWith('https://api.telegram.org/'))
+        throw new Error('Telegram unavailable');
+      return original(input, init);
+    });
+    const response = await submit(challenge);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    expect((await getUser(env, userId))!.verified_until).toBeGreaterThan(now());
+    expect(await env.DB.prepare('SELECT * FROM challenges').first()).toBeNull();
+  });
+  it('supports unexpired links issued before Telegram prompt tracking was added', async () => {
+    const challenge = await prepare();
+    await env.DB.prepare('DELETE FROM challenge_messages').run();
+    accept(challenge);
+    expect((await submit(challenge)).status).toBe(200);
+    expect(calls.filter((c) => c.method === 'editMessageText')).toHaveLength(0);
+    expect(calls.at(-1)).toMatchObject({
+      method: 'sendMessage',
+      body: { chat_id: userId, text: expect.stringContaining('请重新发送') },
+    });
+  });
+  it('does not duplicate success feedback for concurrent submissions', async () => {
+    const challenge = await prepare();
+    accept(challenge);
+    const responses = await Promise.all([submit(challenge), submit(challenge)]);
+    expect(responses.filter((r) => r.status === 200)).toHaveLength(1);
+    expect(responses.filter((r) => [409, 410].includes(r.status))).toHaveLength(1);
+    expect(calls.filter((c) => c.method === 'editMessageText')).toHaveLength(1);
+    expect(calls.filter((c) => c.method === 'sendMessage')).toHaveLength(1);
+  });
+  it('replaces expired prompt associations and cleans them up with the challenge', async () => {
+    const old = await prepare();
+    await env.DB.prepare('UPDATE challenges SET expires_at=?')
+      .bind(now() - 1)
+      .run();
+    await webhook({ message: msg(userId, '/verify') });
+    const challenge = (await env.DB.prepare('SELECT * FROM challenges').first<Challenge>())!;
+    expect(challenge.id).not.toBe(old.id);
+    expect((await env.DB.prepare('SELECT * FROM challenge_messages').all()).results).toEqual([
+      { challenge_id: challenge.id, message_id: nextId },
+    ]);
+    accept(old);
+    expect((await submit(old)).status).toBe(410);
+    expect(calls.filter((c) => c.method === 'editMessageText')).toHaveLength(0);
+    await env.DB.prepare('UPDATE challenges SET expires_at=?')
+      .bind(now() - 1)
+      .run();
+    await cleanup(env);
+    expect(await env.DB.prepare('SELECT * FROM challenge_messages').first()).toBeNull();
+  });
+  it.each(['ban', 'reset'])(
+    'invalidates the link and removes its prompt association after /%s',
+    async (command) => {
+      const challenge = await prepare();
+      accept(challenge);
+      await webhook({ message: msg(env.OWNER_ID, `/${command} ${userId}`) });
+      expect(await env.DB.prepare('SELECT * FROM challenge_messages').first()).toBeNull();
+      const count = calls.length;
+      expect((await submit(challenge)).status).toBe(410);
+      expect(calls).toHaveLength(count);
+      expect((await getUser(env, userId))!.verified_until).toBe(0);
+    },
+  );
   it.each(['hostname', 'action', 'cdata'])(
     'rejects mismatched %s even when Cloudflare returns success',
     async (field) => {
@@ -1105,6 +1221,9 @@ describe('Turnstile server validation', () => {
           .status,
       ).toBe(400);
       expect((await getUser(env, userId))!.verified_until).toBe(0);
+      expect(calls.filter((c) => c.method === 'editMessageText')).toHaveLength(0);
+      expect(calls.filter((c) => c.method === 'sendMessage')).toHaveLength(1);
+      expect(await env.DB.prepare('SELECT * FROM challenge_messages').first()).toBeNull();
     },
   );
   it('cannot downgrade an active Turnstile challenge into native verification', async () => {
